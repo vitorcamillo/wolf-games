@@ -18,6 +18,7 @@ Wolf Games is an add-on for the [CleanYourTV](https://github.com/Gathin23/cleany
 - [Configuration](#configuration)
 - [Shown only with Moonlight](#shown-only-with-moonlight)
 - [Provisioning](#provisioning)
+- [Pairing with the PC](#pairing-with-the-pc)
 - [Security](#security)
 - [Permissions](#permissions)
 - [Tested on](#tested-on)
@@ -143,6 +144,10 @@ adb push wolf-control.json /sdcard/Android/data/io.github.vitorcamillo.wolfgames
 On the first open after the push the add-on validates the file, copies it into its private storage and **deletes the external copy**, so the bearer token does not stay readable on shared storage. An invalid file is discarded, not copied. Until you push a new one, the controller stays as it is; to revoke it, uninstall the add-on (its private storage goes with it).
 
 With the controller provisioned, the add-on also refreshes the catalog and covers from the Wolf itself (same host, same port, same pinned certificate), so a push is only needed when the controller is not provisioned.
+
+## Pairing with the PC
+
+Without `wolf-control.json`, the "PC para jogar" dialog shows a "Parear com o PC" button (after the first pairing it becomes "Parear de novo", and the file is only replaced on success). The TV finds the controller by mDNS, shows a 6-digit PIN and asks you to open http://localhost:47992 on the PC and type it. Enter the PIN within 120 seconds; the TV checks the status every 2 seconds. Once approved, the TV writes `wolf-control.json` to its private storage and shows "Pareado". If it expires, fails or you cancel, it shows "Pareamento não concluído" and nothing is written. The PIN and the token never go to the log. Provisioning by adb still works.
 
 ## Security
 

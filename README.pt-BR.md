@@ -18,6 +18,7 @@ Wolf Games é um complemento do inicializador [CleanYourTV](https://github.com/G
 - [Configuração](#configuração)
 - [Visível apenas com Moonlight](#visível-apenas-com-moonlight)
 - [Provisionamento](#provisionamento)
+- [Parear com o PC](#parear-com-o-pc)
 - [Segurança](#segurança)
 - [Permissões](#permissões)
 - [Testado em](#testado-em)
@@ -143,6 +144,16 @@ adb push wolf-control.json /sdcard/Android/data/io.github.vitorcamillo.wolfgames
 Na primeira abertura após o envio, o complemento valida o arquivo, copia-o para seu armazenamento privado e **apaga a cópia externa**, para que o bearer token não fique legível no armazenamento compartilhado. Um arquivo inválido é descartado, não copiado. Até você enviar um novo, o controlador permanece como está; para revogá-lo, desinstale o complemento (o armazenamento privado vai junto).
 
 Com o controlador provisionado, o complemento também atualiza o catálogo e as capas a partir do próprio Wolf (mesmo host, mesma porta, mesmo certificado fixado), de modo que o envio só é necessário quando o controlador não está provisionado.
+
+## Parear com o PC
+
+Sem `wolf-control.json`, o diálogo "PC para jogar" mostra o botão "Parear com o PC" (depois
+do primeiro pareamento ele vira "Parear de novo", e só troca o arquivo após o sucesso). O
+pareamento: a TV descobre a ponte por mDNS, mostra um PIN de 6 dígitos e diz "No PC, abra
+http://localhost:47992 e digite o PIN". Digite o PIN no PC em até 120 segundos; a TV consulta
+o status a cada 2 segundos. Com a aprovação, a TV grava o `wolf-control.json` no
+armazenamento privado e mostra "Pareado". Se expirar, falhar ou você cancelar, aparece
+"Pareamento não concluído" e nada é gravado. O PIN e o token nunca vão para o log.
 
 ## Segurança
 
