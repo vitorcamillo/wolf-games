@@ -394,6 +394,25 @@ public class WolfPairingTest {
         assertEquals("not_concluded", e.getMessage());
     }
 
+    @Test public void confirmServerErrorFailsImmediately() throws Exception {
+        FakeServer server = new FakeServer(PIN, FP, NONCE, REQUEST_ID, Y_EPH);
+        WolfPairing.Spake2Client client = vectorClient();
+        Deque<WolfPairing.HttpResult> polls = new ArrayDeque<>();
+        polls.add(new WolfPairing.HttpResult(200, confirmJson(server.shareHex())));
+        polls.add(new WolfPairing.HttpResult(200, pendingJson()));
+        java.util.concurrent.atomic.AtomicInteger confirmCalls = new java.util.concurrent.atomic.AtomicInteger();
+        WolfPairing.StatusFetcher fetcher = id -> polls.poll();
+        WolfPairing.Confirmer error = (id, conf) -> {
+            confirmCalls.incrementAndGet();
+            return new WolfPairing.HttpResult(500, "server error");
+        };
+        java.io.IOException e = assertThrows(java.io.IOException.class,
+                () -> WolfPairing.awaitApproval(fetcher, error, client, REQUEST_ID, 5000, ms -> {}, () -> false));
+        assertEquals("pair_error", e.getMessage());
+        assertEquals(1, confirmCalls.get());
+        assertEquals(1, polls.size());
+    }
+
     @Test public void cancelledPairingThrows() {
         WolfPairing.Spake2Client client = vectorClient();
         WolfPairing.StatusFetcher fetcher = id -> new WolfPairing.HttpResult(200, pendingJson());
