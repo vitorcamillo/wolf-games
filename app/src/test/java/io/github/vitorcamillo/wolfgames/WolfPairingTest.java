@@ -128,4 +128,25 @@ public class WolfPairingTest {
         assertEquals(HOST, stored.getString("host_uuid"));
         assertEquals(token, stored.getString("token"));
     }
+
+    @Test public void cancelledAttemptDoesNotBlockRestartWithDelayedApproval() throws Exception {
+        String requestId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        String token = "t".repeat(32);
+        String pending = new JSONObject().put("status", "pending").toString();
+        String approved = new JSONObject().put("status", "approved").put("token", token).put("host_uuid", HOST).toString();
+        java.util.concurrent.atomic.AtomicBoolean firstCancelled = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicBoolean secondCancelled = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        WolfPairing.StatusFetcher delayed = id -> calls.incrementAndGet() == 1
+                ? new WolfPairing.HttpResult(200, pending) : new WolfPairing.HttpResult(200, approved);
+        WolfPairing.Sleeper noSleep = ms -> {};
+        assertThrows(java.io.InterruptedIOException.class,
+                () -> WolfPairing.awaitApproval(delayed, requestId, 5000, noSleep, firstCancelled::get));
+        WolfPairing.Approved result = WolfPairing.awaitApproval(delayed, requestId, 5000, noSleep, secondCancelled::get);
+        assertEquals(HOST, result.hostUuid);
+        assertEquals(token, result.token);
+        // O fetcher atrasado só foi consumido pela segunda tentativa; cancelar a primeira não cancela a segunda.
+        assertEquals(2, calls.get());
+        assertFalse(secondCancelled.get());
+    }
 }

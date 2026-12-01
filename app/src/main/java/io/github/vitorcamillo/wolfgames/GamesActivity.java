@@ -44,7 +44,12 @@ public class GamesActivity extends Activity {
     private final ExecutorService loader=Executors.newSingleThreadExecutor();
     private final ExecutorService syncer=Executors.newSingleThreadExecutor();
     private final ExecutorService pairing=Executors.newSingleThreadExecutor();
-    private volatile boolean pairingCancelled;
+    static final class PairingAttempt {
+        private volatile boolean cancelled;
+        void cancel() {cancelled=true;}
+        boolean isCancelled() {return cancelled;}
+    }
+    private volatile PairingAttempt activePairing;
     private AlertDialog pairingDialog;
     private final List<TextView> cards=new ArrayList<>();
     private final List<TextView> captions=new ArrayList<>();
@@ -126,7 +131,7 @@ public class GamesActivity extends Activity {
         if(sessionMenu!=null)sessionMenu.close();
         loader.shutdownNow();
         syncer.shutdownNow();
-        pairingCancelled=true;
+        cancelActivePairing();
         pairing.shutdownNow();
         recycle();
         super.onDestroy();
@@ -305,7 +310,7 @@ public class GamesActivity extends Activity {
             clearShelf();
             catalog=emptyCatalog;
             pcChoice.setText("PC: "+pickedHostName()+" ▾");
-            pcChoice.setVisibility(hostNames.size()>1?View.VISIBLE:View.GONE);
+            pcChoice.setVisibility(shouldShowPcChoice(hostNames.size())?View.VISIBLE:View.GONE);
             status.setText("Nenhum jogo disponível neste PC.");
             status.setVisibility(View.VISIBLE);
             scroll.setVisibility(View.GONE);
@@ -379,9 +384,8 @@ public class GamesActivity extends Activity {
                 return false;
             });
         }
-        boolean multi=hostNames.size()>1;
         pcChoice.setText("PC: "+pickedHostName()+" ▾");
-        pcChoice.setVisibility(multi?View.VISIBLE:View.GONE);
+        pcChoice.setVisibility(shouldShowPcChoice(hostNames.size())?View.VISIBLE:View.GONE);
         sessionMenu=new WolfSessionMenu(this,catalog.hostUuid,new WolfSessionMenu.Listener() {
             @Override public void launch(String id,String name) {launchControlled(id,name);}
             @Override public void focusShelf() {focusGames();}
@@ -420,25 +424,39 @@ public class GamesActivity extends Activity {
                     if(box!=null)box.setHost(pickedName);
                     if(started && sessionMenu!=null && hasGameCatalog())sessionMenu.resume(); // onStart skips it while another PC is picked.
                     dialog.dismiss();
-                }).setPositiveButton(provisioned?"Parear de novo":"Parear com o PC",(dialog,which)->startPairing())
+                }).setPositiveButton(pairingButtonLabel(provisioned),(dialog,which)->startPairing())
                 .setNeutralButton("Gerenciar no Moonlight",(dialog,which)->openMoonlight())
                 .setNegativeButton("Cancelar",null).show();
+    }
+
+    private PairingAttempt beginPairingAttempt() {
+        PairingAttempt previous=activePairing;
+        if(previous!=null)previous.cancel();
+        PairingAttempt attempt=new PairingAttempt();
+        activePairing=attempt;
+        dismissPairingDialog();
+        return attempt;
+    }
+
+    private void cancelActivePairing() {
+        PairingAttempt attempt=activePairing;
+        if(attempt!=null)attempt.cancel();
     }
 
     /** PIN pairing with the Wolf bridge: mDNS discovery, trust-on-first-use, HMAC proof, 2 s polling. */
     private void startPairing() {
         if(destroyed)return;
-        pairingCancelled=false;
+        final PairingAttempt attempt=beginPairingAttempt();
         pairing.execute(()-> {
             try {
                 String pairIp=null;
                 WolfPairing.ProbeResult probe=null;
                 for(String ip:WolfDiscovery.addresses(GamesActivity.this,3000)) {
-                    if(pairingCancelled || destroyed)return;
+                    if(attempt.isCancelled() || destroyed || activePairing!=attempt)return;
                     try {probe=WolfPairing.probe(ip,3000);pairIp=ip;break;}
                     catch(java.io.IOException ignored) {}
                 }
-                if(probe==null || pairIp==null) {failPairing();return;}
+                if(probe==null || pairIp==null) {failPairing(attempt);return;}
                 final byte[] der=probe.der;
                 final String ip=pairIp;
                 java.security.SecureRandom random=new java.security.SecureRandom();
@@ -447,21 +465,22 @@ public class GamesActivity extends Activity {
                 String proof=WolfPairing.computeProof(pin,probe.fingerprint,nonce);
                 JSONObject request=WolfPairing.buildPairRequest(android.os.Build.MODEL,nonce,proof);
                 javax.net.ssl.SSLSocketFactory pinned=WolfControlClient.trust(java.util.Base64.getEncoder().encodeToString(der));
+                if(attempt.isCancelled() || destroyed || activePairing!=attempt)return;
                 WolfPairing.HttpResult post=WolfPairing.postJson(WolfPairing.pairRequestUrl(ip),request.toString(),pinned);
-                if(post.status!=202) {failPairing();return;}
+                if(post.status!=202) {failPairing(attempt);return;}
                 final String requestId;
                 try {requestId=WolfPairing.parsePairRequest(post.body);}
-                catch(IllegalArgumentException e) {failPairing();return;}
-                main.post(()->showPairingDialog(pin));
-                pollPairing(ip,der,nonce,requestId,pinned);
-            } catch(Exception e) {failPairing();}
+                catch(IllegalArgumentException e) {failPairing(attempt);return;}
+                main.post(()->showPairingDialog(attempt,pin));
+                pollPairing(attempt,ip,der,nonce,requestId,pinned);
+            } catch(Exception e) {failPairing(attempt);}
         });
     }
 
-    private void pollPairing(String ip,byte[] der,String nonce,String requestId,javax.net.ssl.SSLSocketFactory pinned) {
+    private void pollPairing(PairingAttempt attempt,String ip,byte[] der,String nonce,String requestId,javax.net.ssl.SSLSocketFactory pinned) {
         long deadline=SystemClock.uptimeMillis()+WolfPairing.PAIR_TIMEOUT_MS;
         WolfPairing.Approved approved=null;
-        while(!pairingCancelled && !destroyed && SystemClock.uptimeMillis()<deadline) {
+        while(!attempt.isCancelled() && activePairing==attempt && !destroyed && SystemClock.uptimeMillis()<deadline) {
             try {
                 WolfPairing.HttpResult result=WolfPairing.getJson(WolfPairing.pairStatusUrl(ip,requestId),nonce,pinned);
                 if(result.status!=200)break; // 404 ou erro: pareamento nao concluido, sem gravar nada.
@@ -471,24 +490,25 @@ public class GamesActivity extends Activity {
             try {Thread.sleep(WolfPairing.POLL_INTERVAL_MS);}
             catch(InterruptedException e) {Thread.currentThread().interrupt();break;}
         }
-        if(destroyed || pairingCancelled)return;
-        if(approved==null) {failPairing();return;}
+        if(destroyed || attempt.isCancelled() || activePairing!=attempt)return;
+        if(approved==null) {failPairing(attempt);return;}
         try {
+            if(attempt.isCancelled() || activePairing!=attempt || destroyed)return;
             JSONObject config=WolfPairing.buildConfig(approved.hostUuid,approved.token,der);
             File target=new File(getFilesDir(),"wolf-control.json");
             WolfPairing.writeConfig(target,config);
             WolfControlClient.load(target); // Validates before replacing the provisioned controller.
             main.post(()-> {
-                if(destroyed)return;
+                if(destroyed || attempt.isCancelled() || activePairing!=attempt)return;
                 dismissPairingDialog();
                 Toast.makeText(GamesActivity.this,"Pareado",Toast.LENGTH_LONG).show();
                 maybeSync();
             });
-        } catch(Exception e) {failPairing();}
+        } catch(Exception e) {failPairing(attempt);}
     }
 
-    private void showPairingDialog(String pin) {
-        if(destroyed) {pairingCancelled=true;return;}
+    private void showPairingDialog(PairingAttempt attempt,String pin) {
+        if(destroyed || attempt.isCancelled() || activePairing!=attempt) {attempt.cancel();return;}
         TextView pinView=text(pin,48,0xf2ffffff);
         pinView.setTypeface(Typeface.DEFAULT_BOLD);
         pinView.setGravity(Gravity.CENTER);
@@ -502,8 +522,8 @@ public class GamesActivity extends Activity {
         layout.addView(hint);
         layout.addView(pinView);
         pairingDialog=new AlertDialog.Builder(this).setTitle("Parear com o PC").setView(layout)
-                .setNegativeButton("Cancelar",(dialog,which)->pairingCancelled=true)
-                .setOnCancelListener(dialog->pairingCancelled=true).show();
+                .setNegativeButton("Cancelar",(dialog,which)->attempt.cancel())
+                .setOnCancelListener(dialog->attempt.cancel()).show();
     }
 
     private void dismissPairingDialog() {
@@ -513,9 +533,9 @@ public class GamesActivity extends Activity {
         }
     }
 
-    private void failPairing() {
+    private void failPairing(PairingAttempt attempt) {
         main.post(()-> {
-            if(destroyed || pairingCancelled)return;
+            if(destroyed || attempt.isCancelled() || activePairing!=attempt)return;
             dismissPairingDialog();
             Toast.makeText(GamesActivity.this,"Pareamento não concluído",Toast.LENGTH_LONG).show();
         });
@@ -601,6 +621,7 @@ public class GamesActivity extends Activity {
     /** Minimal screen when Moonlight is installed but no valid catalog is available. */
     private void showFallback() {
         clearShelf();
+        if(pcChoice!=null)pcChoice.setVisibility(View.GONE);
         preserveStatusOnStart=true;
         status.setVisibility(View.VISIBLE);
         status.setText("Nenhum catálogo de jogos encontrado. Gere o catálogo no Moonlight e envie os arquivos com adb push (veja o README do Wolf Games).");
@@ -621,6 +642,10 @@ public class GamesActivity extends Activity {
     }
 
     static boolean shouldHideStatusOnStart(boolean preservingStatus) {return !preservingStatus;}
+
+    static boolean shouldShowPcChoice(int hostCount) {return hostCount>=1;}
+
+    static String pairingButtonLabel(boolean provisioned) {return provisioned?"Parear de novo":"Parear com o PC";}
 
     private void clearShelf() {
         if(box!=null) {box.release();root.removeView(box);box=null;}
