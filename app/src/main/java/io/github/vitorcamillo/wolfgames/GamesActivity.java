@@ -460,7 +460,7 @@ public class GamesActivity extends Activity {
         pairingCoordinator.cancelActive();
     }
 
-    /** PIN pairing with the Wolf bridge: mDNS discovery, trust-on-first-use, HMAC proof, 2 s polling. */
+    /** PIN pairing with the Wolf bridge: mDNS discovery, trust-on-first-use, SPAKE2, 2 s polling. */
     private void startPairing() {
         if(destroyed)return;
         final PairingAttempt attempt=beginPairingAttempt();
@@ -479,8 +479,8 @@ public class GamesActivity extends Activity {
                 java.security.SecureRandom random=new java.security.SecureRandom();
                 final String pin=WolfPairing.generatePin(random);
                 final String nonce=WolfPairing.generateNonce(random);
-                String proof=WolfPairing.computeProof(pin,probe.fingerprint,nonce);
-                JSONObject request=WolfPairing.buildPairRequest(android.os.Build.MODEL,nonce,proof);
+                WolfPairing.Spake2Client client=new WolfPairing.Spake2Client(pin,probe.fingerprint,nonce,random);
+                JSONObject request=WolfPairing.buildPairRequest(android.os.Build.MODEL,nonce,client.share());
                 javax.net.ssl.SSLSocketFactory pinned=WolfControlClient.trust(java.util.Base64.getEncoder().encodeToString(der));
                 if(attempt.isCancelled() || destroyed || !pairingCoordinator.isActive(attempt))return;
                 WolfPairing.HttpResult post=WolfPairing.postJson(WolfPairing.pairRequestUrl(ip),request.toString(),pinned);
@@ -489,21 +489,21 @@ public class GamesActivity extends Activity {
                 try {requestId=WolfPairing.parsePairRequest(post.body);}
                 catch(IllegalArgumentException e) {failPairing(attempt);return;}
                 main.post(()->showPairingDialog(attempt,pin));
-                pollPairing(attempt,ip,der,nonce,requestId,pinned);
+                pollPairing(attempt,ip,der,nonce,requestId,pinned,client);
             } catch(Exception e) {failPairing(attempt);}
         });
     }
 
-    static boolean pollAndPublish(PairingCoordinator coordinator,PairingAttempt attempt,WolfPairing.StatusFetcher fetcher,String requestId,long timeoutMs,WolfPairing.Sleeper sleeper,File target,byte[] der) throws IOException {
-        WolfPairing.Approved approved=WolfPairing.awaitApproval(fetcher,requestId,timeoutMs,sleeper,attempt::isCancelled);
+    static boolean pollAndPublish(PairingCoordinator coordinator,PairingAttempt attempt,WolfPairing.StatusFetcher fetcher,WolfPairing.Confirmer confirmer,WolfPairing.Spake2Client client,String requestId,long timeoutMs,WolfPairing.Sleeper sleeper,File target,byte[] der) throws IOException {
+        WolfPairing.Approved approved=WolfPairing.awaitApproval(fetcher,confirmer,client,requestId,timeoutMs,sleeper,attempt::isCancelled);
         JSONObject config=WolfPairing.buildConfig(approved.hostUuid,approved.token,der);
         return coordinator.publishIfActive(attempt,target,config);
     }
 
-    private void pollPairing(PairingAttempt attempt,String ip,byte[] der,String nonce,String requestId,javax.net.ssl.SSLSocketFactory pinned) {
+    private void pollPairing(PairingAttempt attempt,String ip,byte[] der,String nonce,String requestId,javax.net.ssl.SSLSocketFactory pinned,WolfPairing.Spake2Client client) {
         File target=new File(getFilesDir(),"wolf-control.json");
         try {
-            boolean published=pollAndPublish(pairingCoordinator,attempt,id->WolfPairing.getJson(WolfPairing.pairStatusUrl(ip,id),nonce,pinned),requestId,WolfPairing.PAIR_TIMEOUT_MS,ms->Thread.sleep(ms),target,der);
+            boolean published=pollAndPublish(pairingCoordinator,attempt,id->WolfPairing.getJson(WolfPairing.pairStatusUrl(ip,id),nonce,pinned),(id,conf)->WolfPairing.postJson(WolfPairing.pairConfirmUrl(ip),WolfPairing.buildConfirm(id,nonce,conf).toString(),pinned),client,requestId,WolfPairing.PAIR_TIMEOUT_MS,ms->Thread.sleep(ms),target,der);
             if(!published)return;
             WolfControlClient.load(target); // Validates before replacing the provisioned controller.
             main.post(()-> {

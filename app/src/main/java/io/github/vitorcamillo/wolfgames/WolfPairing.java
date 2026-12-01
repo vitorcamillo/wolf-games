@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.math.BigInteger;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
@@ -23,7 +24,7 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 import org.json.JSONObject;
 
-/** Pure pairing logic for the Wolf bridge (PIN + HMAC proof), testable on the JVM. */
+/** Pure pairing logic for the Wolf bridge (PIN + SPAKE2), testable on the JVM. */
 final class WolfPairing {
     static final int PAIR_PORT = 47991;
     static final long POLL_INTERVAL_MS = 2000;
@@ -50,6 +51,10 @@ final class WolfPairing {
 
     interface StatusFetcher {
         HttpResult fetch(String requestId) throws IOException;
+    }
+
+    interface Confirmer {
+        HttpResult confirm(String requestId, String confirmationHex) throws IOException;
     }
 
     interface Sleeper {
@@ -85,14 +90,159 @@ final class WolfPairing {
         }
     }
 
-    static String computeProof(String pin, String fingerprintHex, String nonceHex) {
-        if (pin == null || !pin.matches("[0-9]{6}")) throw new IllegalArgumentException("bad pin");
-        if (fingerprintHex == null || !fingerprintHex.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("bad fingerprint");
-        if (nonceHex == null || !nonceHex.matches("[0-9a-f]{32}")) throw new IllegalArgumentException("bad nonce");
+    /** SPAKE2 group: MODP 2048 bits (RFC 3526, grupo 14), G = 4, Q = (P-1)/2. */
+    static final BigInteger SPAKE2_P = new BigInteger(
+            "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF", 16);
+    static final BigInteger SPAKE2_Q = SPAKE2_P.subtract(BigInteger.ONE).shiftRight(1);
+    static final BigInteger SPAKE2_G = BigInteger.valueOf(4);
+    static final BigInteger SPAKE2_M;
+    static final BigInteger SPAKE2_N;
+    static {
+        try {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            SPAKE2_M = new BigInteger(1, sha.digest("wolf-control-spake2-v1/M".getBytes(StandardCharsets.US_ASCII))).modPow(BigInteger.valueOf(2), SPAKE2_P);
+            SPAKE2_N = new BigInteger(1, sha.digest("wolf-control-spake2-v1/N".getBytes(StandardCharsets.US_ASCII))).modPow(BigInteger.valueOf(2), SPAKE2_P);
+        } catch (Exception e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    static final class Spake2Client {
+        private final String pin;
+        private final String fingerprintHex;
+        private final String nonceHex;
+        private final BigInteger ephemeral;
+        private String requestId;
+        private String expectedServer;
+
+        Spake2Client(String pin, String fingerprintHex, String nonceHex, SecureRandom random) {
+            this(pin, fingerprintHex, nonceHex, randomEphemeral(random));
+        }
+
+        Spake2Client(String pin, String fingerprintHex, String nonceHex, BigInteger ephemeral) {
+            if (pin == null || !pin.matches("[0-9]{6}")) throw new IllegalArgumentException("bad pin");
+            if (fingerprintHex == null || !fingerprintHex.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("bad fingerprint");
+            if (nonceHex == null || !nonceHex.matches("[0-9a-f]{32}")) throw new IllegalArgumentException("bad nonce");
+            if (ephemeral == null || ephemeral.compareTo(BigInteger.ONE) < 0 || ephemeral.compareTo(SPAKE2_Q) >= 0)
+                throw new IllegalArgumentException("bad ephemeral");
+            this.pin = pin;
+            this.fingerprintHex = fingerprintHex;
+            this.nonceHex = nonceHex;
+            this.ephemeral = ephemeral;
+        }
+
+        String share() {
+            return pad512(shareBig());
+        }
+
+        String confirmation(String requestId, String serverShareHex) {
+            String rid = uuid(requestId);
+            BigInteger peer = decodeShare(serverShareHex);
+            BigInteger w = passwordScalar();
+            BigInteger secret = peer.multiply(SPAKE2_N.modPow(w, SPAKE2_P).modInverse(SPAKE2_P)).mod(SPAKE2_P).modPow(ephemeral, SPAKE2_P);
+            if (secret.equals(BigInteger.ONE)) throw new IllegalArgumentException("bad share");
+            byte[] key = sessionKey(fingerprintHex, nonceHex, shareBig(), peer, secret);
+            String ours = confirmationHex(key, "client", rid, fingerprintHex, nonceHex);
+            expectedServer = confirmationHex(key, "server", rid, fingerprintHex, nonceHex);
+            this.requestId = rid;
+            return ours;
+        }
+
+        boolean verifyServer(String requestId, String serverConfirmation) {
+            if (this.requestId == null || expectedServer == null || serverConfirmation == null) return false;
+            final String rid;
+            try {
+                rid = uuid(requestId);
+            } catch (IllegalArgumentException e) {
+                return false;
+            }
+            if (!rid.equals(this.requestId)) return false;
+            return MessageDigest.isEqual(expectedServer.getBytes(StandardCharsets.US_ASCII),
+                    serverConfirmation.getBytes(StandardCharsets.US_ASCII));
+        }
+
+        private BigInteger shareBig() {
+            BigInteger w = passwordScalar();
+            return SPAKE2_G.modPow(ephemeral, SPAKE2_P).multiply(SPAKE2_M.modPow(w, SPAKE2_P)).mod(SPAKE2_P);
+        }
+
+        private BigInteger passwordScalar() {
+            try {
+                byte[] digest = MessageDigest.getInstance("SHA-256")
+                        .digest(("wolf-control-pake-v1|password|" + fingerprintHex + "|" + pin).getBytes(StandardCharsets.US_ASCII));
+                BigInteger w = new BigInteger(1, digest).mod(SPAKE2_Q);
+                return w.equals(BigInteger.ZERO) ? BigInteger.ONE : w;
+            } catch (Exception e) {
+                throw new IllegalStateException("SHA-256 missing", e);
+            }
+        }
+    }
+
+    private static BigInteger randomEphemeral(SecureRandom random) {
+        if (random == null) throw new IllegalArgumentException("no random");
+        int bits = SPAKE2_Q.bitLength();
+        for (;;) {
+            BigInteger x = new BigInteger(bits, random);
+            if (x.compareTo(BigInteger.ONE) >= 0 && x.compareTo(SPAKE2_Q) < 0) return x;
+        }
+    }
+
+    private static BigInteger decodeShare(String shareHex) {
+        if (shareHex == null || !shareHex.matches("[0-9a-f]{512}")) throw new IllegalArgumentException("bad share");
+        BigInteger y = new BigInteger(shareHex, 16);
+        if (y.compareTo(BigInteger.ONE) <= 0 || y.compareTo(SPAKE2_P) >= 0) throw new IllegalArgumentException("bad share");
+        if (!y.modPow(SPAKE2_Q, SPAKE2_P).equals(BigInteger.ONE)) throw new IllegalArgumentException("bad share");
+        return y;
+    }
+
+    private static String pad512(BigInteger value) {
+        String digits = value.toString(16);
+        if (digits.length() > 512) throw new IllegalArgumentException("bad share");
+        StringBuilder out = new StringBuilder(512);
+        for (int i = digits.length(); i < 512; i++) out.append('0');
+        return out.append(digits).toString();
+    }
+
+    private static byte[] to256(BigInteger value) {
+        byte[] raw = value.toByteArray();
+        if (raw.length == 257 && raw[0] == 0) {
+            byte[] out = new byte[256];
+            System.arraycopy(raw, 1, out, 0, 256);
+            return out;
+        }
+        if (raw.length <= 256) {
+            byte[] out = new byte[256];
+            System.arraycopy(raw, 0, out, 256 - raw.length, raw.length);
+            return out;
+        }
+        throw new IllegalArgumentException("bad scalar");
+    }
+
+    private static byte[] sessionKey(String fingerprintHex, String nonceHex, BigInteger x, BigInteger y, BigInteger k) {
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            out.write("wolf-control-pake-v1".getBytes(StandardCharsets.US_ASCII));
+            out.write('|');
+            out.write(fingerprintHex.getBytes(StandardCharsets.US_ASCII));
+            out.write('|');
+            out.write(nonceHex.getBytes(StandardCharsets.US_ASCII));
+            out.write('|');
+            out.write(to256(x));
+            out.write('|');
+            out.write(to256(y));
+            out.write('|');
+            out.write(to256(k));
+            return MessageDigest.getInstance("SHA-256").digest(out.toByteArray());
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 missing", e);
+        }
+    }
+
+    private static String confirmationHex(byte[] key, String side, String requestId, String fingerprintHex, String nonceHex) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(pin.getBytes(StandardCharsets.US_ASCII), "HmacSHA256"));
-            byte[] out = mac.doFinal((fingerprintHex + "|" + nonceHex).getBytes(StandardCharsets.US_ASCII));
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            byte[] out = mac.doFinal((side + "|" + requestId + "|" + fingerprintHex + "|" + nonceHex).getBytes(StandardCharsets.US_ASCII));
             return hex(out);
         } catch (Exception e) {
             throw new IllegalStateException("HMAC-SHA256 missing", e);
@@ -122,14 +272,30 @@ final class WolfPairing {
         return "https://" + ip + ":" + PAIR_PORT + "/v1/pair/status/" + requestId;
     }
 
-    static JSONObject buildPairRequest(String deviceModel, String nonceHex, String proofHex) {
+    static JSONObject buildPairRequest(String deviceModel, String nonceHex, String pakeShareHex) {
         if (nonceHex == null || !nonceHex.matches("[0-9a-f]{32}")) throw new IllegalArgumentException("bad nonce");
-        if (proofHex == null || !proofHex.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("bad proof");
+        if (pakeShareHex == null || !pakeShareHex.matches("[0-9a-f]{512}")) throw new IllegalArgumentException("bad share");
         String device = sanitizeDeviceName(deviceModel);
         try {
-            return new JSONObject().put("device_name", device).put("nonce", nonceHex).put("proof", proofHex);
+            return new JSONObject().put("device_name", device).put("nonce", nonceHex).put("pake_share", pakeShareHex);
         } catch (Exception e) {
             throw new IllegalArgumentException("bad pair request", e);
+        }
+    }
+
+    static String pairConfirmUrl(String ip) {
+        if (ip == null || ip.isEmpty()) throw new IllegalArgumentException("bad ip");
+        return "https://" + ip + ":" + PAIR_PORT + "/v1/pair/confirm";
+    }
+
+    static JSONObject buildConfirm(String requestId, String nonceHex, String confirmationHex) {
+        String id = uuid(requestId);
+        if (nonceHex == null || !nonceHex.matches("[0-9a-f]{32}")) throw new IllegalArgumentException("bad nonce");
+        if (confirmationHex == null || !confirmationHex.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("bad confirmation");
+        try {
+            return new JSONObject().put("request_id", id).put("nonce", nonceHex).put("confirmation", confirmationHex);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("bad confirm", e);
         }
     }
 
@@ -147,16 +313,38 @@ final class WolfPairing {
         }
     }
 
-    /** Returns null while pending, the approval when approved, throws on anything else. */
-    static Approved parseStatus(String body) {
+    static final class StatusResult {
+        final String status;
+        final String serverShare;
+        final String hostUuid;
+        final String token;
+        final String serverConfirmation;
+        StatusResult(String status, String serverShare, String hostUuid, String token, String serverConfirmation) {
+            this.status = status;
+            this.serverShare = serverShare;
+            this.hostUuid = hostUuid;
+            this.token = token;
+            this.serverConfirmation = serverConfirmation;
+        }
+    }
+
+    static StatusResult parseStatus(String body) {
         try {
             JSONObject json = new JSONObject(body);
             String status = json.getString("status");
-            if ("pending".equals(status)) return null;
+            if ("pending".equals(status)) return new StatusResult("pending", null, null, null, null);
+            if ("confirm".equals(status)) {
+                String share = json.getString("server_share");
+                if (share == null || !share.matches("[0-9a-f]{512}")) throw new IllegalArgumentException("bad server_share");
+                return new StatusResult("confirm", share, null, null, null);
+            }
             if (!"approved".equals(status)) throw new IllegalArgumentException("bad status");
             String token = json.getString("token");
             if (token == null || !token.matches("[A-Za-z0-9_-]{32,128}")) throw new IllegalArgumentException("bad token");
-            return new Approved(uuid(json.getString("host_uuid")), token);
+            String host = uuid(json.getString("host_uuid"));
+            String confirmation = json.getString("server_confirmation");
+            if (confirmation == null || !confirmation.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("bad server_confirmation");
+            return new StatusResult("approved", null, host, token, confirmation);
         } catch (IllegalArgumentException e) {
             throw e;
         } catch (Exception e) {
@@ -278,21 +466,55 @@ final class WolfPairing {
         }
     }
 
-    static Approved awaitApproval(StatusFetcher fetcher, String requestId, long timeoutMs, Sleeper sleeper, Cancelled cancelled)
-            throws IOException {
-        if (fetcher == null || requestId == null) throw new IOException("bad poll");
+    static Approved awaitApproval(StatusFetcher fetcher, Confirmer confirmer, Spake2Client client, String requestId,
+            long timeoutMs, Sleeper sleeper, Cancelled cancelled) throws IOException {
+        if (fetcher == null || confirmer == null || client == null || requestId == null) throw new IOException("bad poll");
         uuid(requestId);
         long deadline = System.currentTimeMillis() + Math.max(1, timeoutMs);
+        String lastShare = null;
         for (;;) {
             if (cancelled != null && cancelled.isCancelled()) throw new java.io.InterruptedIOException("cancelled");
             HttpResult response = fetcher.fetch(requestId);
             if (cancelled != null && cancelled.isCancelled()) throw new java.io.InterruptedIOException("cancelled");
             if (response.status == 200) {
+                final StatusResult parsed;
                 try {
-                    Approved approved = parseStatus(response.body);
-                    if (approved != null) return approved;
+                    parsed = parseStatus(response.body);
                 } catch (IllegalArgumentException e) {
                     throw new IOException("protocol_error", e);
+                }
+                if ("approved".equals(parsed.status)) {
+                    if (!client.verifyServer(requestId, parsed.serverConfirmation)) throw new IOException("protocol_error");
+                    return new Approved(parsed.hostUuid, parsed.token);
+                }
+                if ("confirm".equals(parsed.status) && (lastShare == null || !lastShare.equals(parsed.serverShare))) {
+                    final String ours;
+                    try {
+                        ours = client.confirmation(requestId, parsed.serverShare);
+                    } catch (IllegalArgumentException e) {
+                        throw new IOException("protocol_error", e);
+                    }
+                    lastShare = parsed.serverShare;
+                    if (cancelled != null && cancelled.isCancelled()) throw new java.io.InterruptedIOException("cancelled");
+                    HttpResult confirm = confirmer.confirm(requestId, ours);
+                    if (confirm.status == 200) {
+                        final boolean ok;
+                        try {
+                            JSONObject json = new JSONObject(confirm.body);
+                            ok = "approved".equals(json.optString("status", null))
+                                    && client.verifyServer(requestId, json.optString("server_confirmation", null));
+                        } catch (Exception e) {
+                            throw new IOException("protocol_error", e);
+                        }
+                        if (!ok) throw new IOException("protocol_error");
+                        continue;
+                    } else if (confirm.status == 401) {
+                        // PIN errado no PC: espera o usuário digitar de novo e um share novo chegar.
+                    } else if (confirm.status == 404) {
+                        throw new IOException("not_concluded");
+                    } else {
+                        throw new IOException("pair_error");
+                    }
                 }
             } else if (response.status == 404) {
                 throw new IOException("not_concluded");
