@@ -286,6 +286,7 @@ final class WolfPairing {
         for (;;) {
             if (cancelled != null && cancelled.isCancelled()) throw new java.io.InterruptedIOException("cancelled");
             HttpResult response = fetcher.fetch(requestId);
+            if (cancelled != null && cancelled.isCancelled()) throw new java.io.InterruptedIOException("cancelled");
             if (response.status == 200) {
                 try {
                     Approved approved = parseStatus(response.body);

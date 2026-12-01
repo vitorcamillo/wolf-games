@@ -49,7 +49,27 @@ public class GamesActivity extends Activity {
         void cancel() {cancelled=true;}
         boolean isCancelled() {return cancelled;}
     }
-    private volatile PairingAttempt activePairing;
+    /** Coordinates cancellation, attempt replacement and config publication on one monitor. */
+    static final class PairingCoordinator {
+        private PairingAttempt active;
+        private boolean closed;
+        synchronized PairingAttempt begin() {
+            if(active!=null)active.cancel();
+            PairingAttempt attempt=new PairingAttempt();
+            if(closed)attempt.cancel(); else active=attempt;
+            return attempt;
+        }
+        synchronized void cancel(PairingAttempt attempt) {if(attempt!=null)attempt.cancel();}
+        synchronized void cancelActive() {if(active!=null)active.cancel();}
+        synchronized void close() {closed=true;if(active!=null)active.cancel();}
+        synchronized boolean isActive(PairingAttempt attempt) {return !closed && attempt!=null && active==attempt && !attempt.isCancelled();}
+        synchronized boolean publishIfActive(PairingAttempt attempt,File target,JSONObject config) throws IOException {
+            if(!isActive(attempt))return false;
+            WolfPairing.writeConfig(target,config);
+            return true;
+        }
+    }
+    private final PairingCoordinator pairingCoordinator=new PairingCoordinator();
     private AlertDialog pairingDialog;
     private final List<TextView> cards=new ArrayList<>();
     private final List<TextView> captions=new ArrayList<>();
@@ -132,6 +152,7 @@ public class GamesActivity extends Activity {
         loader.shutdownNow();
         syncer.shutdownNow();
         cancelActivePairing();
+        pairingCoordinator.close();
         pairing.shutdownNow();
         recycle();
         super.onDestroy();
@@ -430,17 +451,13 @@ public class GamesActivity extends Activity {
     }
 
     private PairingAttempt beginPairingAttempt() {
-        PairingAttempt previous=activePairing;
-        if(previous!=null)previous.cancel();
-        PairingAttempt attempt=new PairingAttempt();
-        activePairing=attempt;
+        PairingAttempt attempt=pairingCoordinator.begin();
         dismissPairingDialog();
         return attempt;
     }
 
     private void cancelActivePairing() {
-        PairingAttempt attempt=activePairing;
-        if(attempt!=null)attempt.cancel();
+        pairingCoordinator.cancelActive();
     }
 
     /** PIN pairing with the Wolf bridge: mDNS discovery, trust-on-first-use, HMAC proof, 2 s polling. */
@@ -452,7 +469,7 @@ public class GamesActivity extends Activity {
                 String pairIp=null;
                 WolfPairing.ProbeResult probe=null;
                 for(String ip:WolfDiscovery.addresses(GamesActivity.this,3000)) {
-                    if(attempt.isCancelled() || destroyed || activePairing!=attempt)return;
+                    if(attempt.isCancelled() || destroyed || !pairingCoordinator.isActive(attempt))return;
                     try {probe=WolfPairing.probe(ip,3000);pairIp=ip;break;}
                     catch(java.io.IOException ignored) {}
                 }
@@ -465,7 +482,7 @@ public class GamesActivity extends Activity {
                 String proof=WolfPairing.computeProof(pin,probe.fingerprint,nonce);
                 JSONObject request=WolfPairing.buildPairRequest(android.os.Build.MODEL,nonce,proof);
                 javax.net.ssl.SSLSocketFactory pinned=WolfControlClient.trust(java.util.Base64.getEncoder().encodeToString(der));
-                if(attempt.isCancelled() || destroyed || activePairing!=attempt)return;
+                if(attempt.isCancelled() || destroyed || !pairingCoordinator.isActive(attempt))return;
                 WolfPairing.HttpResult post=WolfPairing.postJson(WolfPairing.pairRequestUrl(ip),request.toString(),pinned);
                 if(post.status!=202) {failPairing(attempt);return;}
                 final String requestId;
@@ -477,38 +494,29 @@ public class GamesActivity extends Activity {
         });
     }
 
+    static boolean pollAndPublish(PairingCoordinator coordinator,PairingAttempt attempt,WolfPairing.StatusFetcher fetcher,String requestId,long timeoutMs,WolfPairing.Sleeper sleeper,File target,byte[] der) throws IOException {
+        WolfPairing.Approved approved=WolfPairing.awaitApproval(fetcher,requestId,timeoutMs,sleeper,attempt::isCancelled);
+        JSONObject config=WolfPairing.buildConfig(approved.hostUuid,approved.token,der);
+        return coordinator.publishIfActive(attempt,target,config);
+    }
+
     private void pollPairing(PairingAttempt attempt,String ip,byte[] der,String nonce,String requestId,javax.net.ssl.SSLSocketFactory pinned) {
-        long deadline=SystemClock.uptimeMillis()+WolfPairing.PAIR_TIMEOUT_MS;
-        WolfPairing.Approved approved=null;
-        while(!attempt.isCancelled() && activePairing==attempt && !destroyed && SystemClock.uptimeMillis()<deadline) {
-            try {
-                WolfPairing.HttpResult result=WolfPairing.getJson(WolfPairing.pairStatusUrl(ip,requestId),nonce,pinned);
-                if(result.status!=200)break; // 404 ou erro: pareamento nao concluido, sem gravar nada.
-                WolfPairing.Approved parsed=WolfPairing.parseStatus(result.body);
-                if(parsed!=null) {approved=parsed;break;}
-            } catch(Exception ignored) {break;}
-            try {Thread.sleep(WolfPairing.POLL_INTERVAL_MS);}
-            catch(InterruptedException e) {Thread.currentThread().interrupt();break;}
-        }
-        if(destroyed || attempt.isCancelled() || activePairing!=attempt)return;
-        if(approved==null) {failPairing(attempt);return;}
+        File target=new File(getFilesDir(),"wolf-control.json");
         try {
-            if(attempt.isCancelled() || activePairing!=attempt || destroyed)return;
-            JSONObject config=WolfPairing.buildConfig(approved.hostUuid,approved.token,der);
-            File target=new File(getFilesDir(),"wolf-control.json");
-            WolfPairing.writeConfig(target,config);
+            boolean published=pollAndPublish(pairingCoordinator,attempt,id->WolfPairing.getJson(WolfPairing.pairStatusUrl(ip,id),nonce,pinned),requestId,WolfPairing.PAIR_TIMEOUT_MS,ms->Thread.sleep(ms),target,der);
+            if(!published)return;
             WolfControlClient.load(target); // Validates before replacing the provisioned controller.
             main.post(()-> {
-                if(destroyed || attempt.isCancelled() || activePairing!=attempt)return;
+                if(destroyed || !pairingCoordinator.isActive(attempt))return;
                 dismissPairingDialog();
                 Toast.makeText(GamesActivity.this,"Pareado",Toast.LENGTH_LONG).show();
                 maybeSync();
             });
-        } catch(Exception e) {failPairing(attempt);}
+        } catch(Exception e) {if(!destroyed && pairingCoordinator.isActive(attempt))failPairing(attempt);}
     }
 
     private void showPairingDialog(PairingAttempt attempt,String pin) {
-        if(destroyed || attempt.isCancelled() || activePairing!=attempt) {attempt.cancel();return;}
+        if(destroyed || !pairingCoordinator.isActive(attempt)) {pairingCoordinator.cancel(attempt);return;}
         TextView pinView=text(pin,48,0xf2ffffff);
         pinView.setTypeface(Typeface.DEFAULT_BOLD);
         pinView.setGravity(Gravity.CENTER);
@@ -522,8 +530,8 @@ public class GamesActivity extends Activity {
         layout.addView(hint);
         layout.addView(pinView);
         pairingDialog=new AlertDialog.Builder(this).setTitle("Parear com o PC").setView(layout)
-                .setNegativeButton("Cancelar",(dialog,which)->attempt.cancel())
-                .setOnCancelListener(dialog->attempt.cancel()).show();
+                .setNegativeButton("Cancelar",(dialog,which)->pairingCoordinator.cancel(attempt))
+                .setOnCancelListener(dialog->pairingCoordinator.cancel(attempt)).show();
     }
 
     private void dismissPairingDialog() {
@@ -535,7 +543,7 @@ public class GamesActivity extends Activity {
 
     private void failPairing(PairingAttempt attempt) {
         main.post(()-> {
-            if(destroyed || attempt.isCancelled() || activePairing!=attempt)return;
+            if(destroyed || !pairingCoordinator.isActive(attempt))return;
             dismissPairingDialog();
             Toast.makeText(GamesActivity.this,"Pareamento não concluído",Toast.LENGTH_LONG).show();
         });

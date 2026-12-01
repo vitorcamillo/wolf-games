@@ -129,24 +129,62 @@ public class WolfPairingTest {
         assertEquals(token, stored.getString("token"));
     }
 
-    @Test public void cancelledAttemptDoesNotBlockRestartWithDelayedApproval() throws Exception {
+    @Test public void inFlightApprovalFromCancelledAttemptDoesNotWriteConfig() throws Exception {
+        KeyStore store = KeyStore.getInstance("PKCS12");
+        try (java.io.InputStream input = Files.newInputStream(keystore)) {
+            store.load(input, PASSWORD);
+        }
+        byte[] der = store.getCertificate("fixture").getEncoded();
         String requestId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-        String token = "t".repeat(32);
-        String pending = new JSONObject().put("status", "pending").toString();
-        String approved = new JSONObject().put("status", "approved").put("token", token).put("host_uuid", HOST).toString();
-        java.util.concurrent.atomic.AtomicBoolean firstCancelled = new java.util.concurrent.atomic.AtomicBoolean(true);
-        java.util.concurrent.atomic.AtomicBoolean secondCancelled = new java.util.concurrent.atomic.AtomicBoolean(false);
-        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
-        WolfPairing.StatusFetcher delayed = id -> calls.incrementAndGet() == 1
-                ? new WolfPairing.HttpResult(200, pending) : new WolfPairing.HttpResult(200, approved);
+        String oldToken = "o".repeat(32);
+        String newToken = "n".repeat(32);
+        String approvedOld = new JSONObject().put("status", "approved").put("token", oldToken).put("host_uuid", HOST).toString();
+        String approvedNew = new JSONObject().put("status", "approved").put("token", newToken).put("host_uuid", HOST).toString();
+        File target = new File(folder.getRoot(), "wolf-control.json");
+        GamesActivity.PairingCoordinator coordinator = new GamesActivity.PairingCoordinator();
+        GamesActivity.PairingAttempt first = coordinator.begin();
+        java.util.concurrent.CountDownLatch fetchStarted = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseFetch = new java.util.concurrent.CountDownLatch(1);
+        WolfPairing.StatusFetcher blocked = id -> {
+            fetchStarted.countDown();
+            try {
+                if (!releaseFetch.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new java.io.IOException("latch timeout");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new java.io.InterruptedIOException("interrupted");
+            }
+            return new WolfPairing.HttpResult(200, approvedOld);
+        };
         WolfPairing.Sleeper noSleep = ms -> {};
-        assertThrows(java.io.InterruptedIOException.class,
-                () -> WolfPairing.awaitApproval(delayed, requestId, 5000, noSleep, firstCancelled::get));
-        WolfPairing.Approved result = WolfPairing.awaitApproval(delayed, requestId, 5000, noSleep, secondCancelled::get);
-        assertEquals(HOST, result.hostUuid);
-        assertEquals(token, result.token);
-        // O fetcher atrasado só foi consumido pela segunda tentativa; cancelar a primeira não cancela a segunda.
-        assertEquals(2, calls.get());
-        assertFalse(secondCancelled.get());
+        java.util.concurrent.atomic.AtomicReference<Boolean> firstPublished = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<Exception> firstFailure = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread firstThread = new Thread(() -> {
+            try {
+                firstPublished.set(GamesActivity.pollAndPublish(coordinator, first, blocked, requestId, 5000, noSleep, target, der));
+            } catch (Exception e) {
+                firstFailure.set(e);
+            }
+        });
+        firstThread.start();
+        // Consulta bloqueada com resposta em trânsito: cancela, reinicia e só então libera a aprovação atrasada.
+        assertTrue(fetchStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        coordinator.cancel(first);
+        GamesActivity.PairingAttempt second = coordinator.begin();
+        releaseFetch.countDown();
+        firstThread.join(5000);
+        assertFalse(firstThread.isAlive());
+        assertTrue(firstFailure.get() == null || firstFailure.get() instanceof java.io.InterruptedIOException);
+        assertFalse(Boolean.TRUE.equals(firstPublished.get()));
+        assertFalse(target.exists());
+        // Mesmo com aprovação em mãos, a publicação da tentativa antiga é recusada após o reinício.
+        assertFalse(coordinator.publishIfActive(first, target, WolfPairing.buildConfig(HOST, oldToken, der)));
+        assertFalse(target.exists());
+        // A tentativa nova usa o mesmo fluxo de produção e grava a própria configuração.
+        boolean published = GamesActivity.pollAndPublish(coordinator, second, id -> new WolfPairing.HttpResult(200, approvedNew), requestId, 5000, noSleep, target, der);
+        assertTrue(published);
+        JSONObject stored = new JSONObject(new String(Files.readAllBytes(target.toPath()), StandardCharsets.UTF_8));
+        assertEquals(newToken, stored.getString("token"));
+        assertEquals(HOST, stored.getString("host_uuid"));
+        assertNotNull(WolfControlClient.load(target));
     }
 }
